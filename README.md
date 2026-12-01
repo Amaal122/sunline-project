@@ -28,6 +28,7 @@ The repository is organized as a small monorepo:
 - [Repository structure](#repository-structure)
 - [Frontend](#frontend)
 - [Backend](#backend)
+- [Agent AI et assistance client](#agent-ai-et-assistance-client)
 - [Data model](#data-model)
 - [Authentication and authorization](#authentication-and-authorization)
 - [Cart and checkout behavior](#cart-and-checkout-behavior)
@@ -193,6 +194,7 @@ Cloudinary or the development `placehold.co` host configured in
   lookup.
 - `admin_products.py`: protected product, variant, and image administration.
 - `admin_orders.py`: protected order management.
+- `agent.py`: customer assistant endpoints and admin escalation endpoints.
 
 ### Services
 
@@ -219,6 +221,159 @@ Cloudinary or the development `placehold.co` host configured in
 The top-level `GET /` endpoint returns the API status and the documentation
 path. Interactive API documentation is available at `/docs`; ReDoc is
 available at `/redoc`.
+
+## Agent AI et assistance client
+
+SUNLINE includes a customer-facing AI assistant in the storefront
+([`frontend/src/components/chat/ChatWidget.tsx`](frontend/src/components/chat/ChatWidget.tsx)).
+It can answer product and store-policy questions, look up order information
+under controlled conditions, and record cases for a human advisor. The backend
+agent is implemented in [`backend/sunline_agent`](backend/sunline_agent); it
+uses a small Python tool loop rather than an agent framework. The older
+[`sunline_agent_project`](sunline_agent_project/README.md) directory contains a
+standalone prototype and demo setup; the integrated application uses the
+`backend/` implementation.
+
+### Capabilities and tools
+
+The model can request these validated tools. Tool arguments are checked with
+Pydantic before execution, and database operations are parameterized.
+
+| Tool | What it does | Important limits |
+| --- | --- | --- |
+| `search_products` | Searches active catalog products by name, description, or fit; optionally filters by size and maximum price. | Returns at most 10 matches (5 by default), with price, fit, and whether any variant is in stock. |
+| `get_product` | Reads one product and its color/size variants. | Reports variant stock and effective price, including a variant price override. |
+| `search_knowledge_base` | Retrieves passages about delivery, returns/exchanges, payment, sizing, and garment care. | Answers must be supported by indexed passages. A low match score or missing information is treated as unknown. |
+| `get_my_orders` | Lists recent orders for the authenticated customer. | Identity is supplied by the backend; the model cannot choose a user ID. |
+| `get_order_status` | Reads one order and its item summary. | A signed-in customer can read only their own order. A guest must provide the order number and checkout phone number, and can only read a guest order. |
+| `escalate_to_human` | Creates a support case and returns its reference and configured contact details. | Personal phone numbers and email addresses are redacted from the saved summary. The assistant cannot change or cancel orders. |
+
+For order lookups, the response excludes customer name, phone, email, street
+address, postal code, and database IDs. A failed lookup uses the same response
+for a nonexistent order, an order owned by someone else, or a mismatched phone
+number, so it does not confirm whether an order number exists. Guest order
+lookup failures are rate-limited by conversation/order and client IP.
+
+### Conversation flow and endpoints
+
+The API router is mounted at `/api/agent`:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/agent/chat` | Standard JSON chat. Accepts `message` (1 to 1,000 characters) and an optional `conversation_id`; returns `reply` and `conversation_id`. |
+| `POST` | `/api/agent/chat/stream` | Server-Sent Events (SSE) chat stream. Emits conversation metadata, generic progress stages, the answer, and completion/error events. |
+| `GET` | `/api/agent/admin/escalations` | Admin-only list of support cases. Optional status (`open` or `done`) and limit (1–200; default 50). |
+| `PATCH` | `/api/agent/admin/escalations/{esc_id}` | Admin-only status update; accepted statuses are `open` and `done`. |
+
+Authentication is optional for chat. The backend derives the owner from the
+existing SUNLINE login dependency; a submitted conversation ID is resumed only
+if it belongs to the same signed-in user or guest owner. Conversation history
+stays server-side in Redis for two hours, and only the latest four question and
+answer pairs are retained. The browser cannot submit its own history, identity,
+or role. The admin escalation page is
+[`frontend/src/app/admin/escalations/page.tsx`](frontend/src/app/admin/escalations/page.tsx)
+and requires the application's admin authorization.
+
+The integrated router currently applies in-process sliding-window quotas of
+20 messages/minute per user (or guest IP) and 60 messages/10 minutes per IP.
+Order lookup attempts are capped at 5 failures per conversation/order in 15
+minutes and 25 failures per IP in 15 minutes. Conversation state is Redis-backed
+in the application; the limiter defaults in the router are in-process, so a
+multi-worker production deployment should wire the Redis limiter implementations
+from `sunline_agent.state.redis_state` as well.
+
+### Knowledge base
+
+The Markdown sources in [`backend/knowledge`](backend/knowledge) currently cover
+delivery, returns and exchanges, payment, the size guide, and garment care.
+They are split into chunks and indexed in a separate database using cosine
+similarity over normalized embeddings. The current search scans the indexed
+vectors directly, which is suitable for a small set of policy documents. A
+source change must be re-indexed before it can affect answers.
+
+From the `backend` directory, build or refresh the index with:
+
+```powershell
+python -m sunline_agent.kb_index
+```
+
+The default `EMBED_PROVIDER=hashing` runs locally without an embedding API. The
+other supported options are `fastembed` (set `EMBED_MODEL`) and `api` (set the
+embedding model, base URL, and key). Set `KB_MIN_SCORE` to control the minimum
+similarity score accepted as a match. The policy Markdown files include comments
+that mark their values as examples; replace those with SUNLINE's approved policy
+before using them to answer customers.
+
+### Model configuration
+
+The default provider is an OpenAI-compatible endpoint (default model
+`llama-3.3-70b-versatile`, default base URL the Groq-compatible API). Ollama and
+other OpenAI-compatible services can be selected with `LLM_BASE_URL` and
+`MODEL`. The code also has an Anthropic adapter; using it requires the optional
+`anthropic` Python package and `ANTHROPIC_API_KEY`, which are not included in
+`backend/requirements.txt`.
+
+Add the following agent settings to `backend/.env` (the current
+`backend/.env.example` does not yet list these agent-specific variables):
+
+```dotenv
+PROVIDER=openai_compat
+MODEL=llama-3.3-70b-versatile
+LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_API_KEY=replace-with-provider-key
+LOG_DATABASE_URL=sqlite:///agent_logs.db
+KB_DATABASE_URL=sqlite:///kb.db
+KB_DIR=knowledge
+KB_MIN_SCORE=0.2
+EMBED_PROVIDER=hashing
+# For fastembed or api embedding providers:
+EMBED_MODEL=
+EMBED_BASE_URL=
+EMBED_API_KEY=
+ESCALATION_CONTACT=
+ESCALATION_HOURS=
+```
+
+`DATABASE_URL` is already used by the main backend for catalog and order data.
+The integrated agent receives the backend database session for its read tools;
+`LOG_DATABASE_URL` stores agent runs, steps, and escalation cases, while
+`KB_DATABASE_URL` stores knowledge chunks and embeddings. Keep provider keys in
+the server-side backend environment only. If `ESCALATION_CONTACT` is empty, the
+assistant records a case and tells the customer that a human advisor will review
+it, without inventing contact details or opening hours.
+
+### Grounding, safety, and traceability
+
+- The system prompt requires a knowledge-base lookup for every policy, sizing,
+  or care question and a fresh catalog lookup for stock and price questions.
+- A grounding check blocks unsupported numbers in the final answer and retries
+  the model; an order-number check also requires an order tool before answering
+  about an order.
+- Each customer message has a maximum of 6 model steps, a 20,000-token run
+  budget, and a default output limit of 2,048 tokens per model call. Truncated
+  replies are retried once and are not returned as complete answers.
+- Every run and step is logged with model/tool activity, duration, token counts,
+  output, and outcome. Logs contain customer messages; the provided cleanup
+  command removes runs and steps older than the selected retention period (30
+  days by default):
+
+  ```powershell
+  cd backend
+  python -m sunline_agent.purge_logs --days 30
+  ```
+
+- Escalations are separate business records and are not removed by that cleanup
+  command. Review them from the admin page, `GET /api/agent/admin/escalations`,
+  or `python -m sunline_agent.show_escalations`.
+- A generated least-privilege PostgreSQL role is available through
+  `python -m sunline_agent.grants`; it grants SELECT on only the columns listed
+  in `shop_tables.READ_TABLES`. The integrated application currently passes its
+  normal backend DB session to the tools, so this generated role is an optional
+  deployment hardening step rather than an automatically applied setting.
+
+Agent behavior is covered by backend tests in `backend/tests/test_agent.py`,
+`test_api.py`, `test_stream.py`, and related tool tests. The scripted fake LLM
+lets those tests run without a provider key.
 
 ## Data model
 
